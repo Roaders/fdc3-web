@@ -137,9 +137,7 @@ export function generateHandshakeResponseMessage(
         },
         payload: {
             // This Desktop Agent handles channel selection / intent resolution itself and does not ask
-            // the app to inject the reference UIs, so both URLs are returned as `false`. The app's
-            // requested flags (message.payload.channelSelector / intentResolver) are still respected by
-            // the getAgent() implementation, which only injects a UI iframe when a URL is supplied here.
+            // the app to inject the reference UIs, so both URLs are returned as `false`.
             channelSelectorUrl: false,
             fdc3Version: FDC3_VERSION,
             intentResolverUrl: false,

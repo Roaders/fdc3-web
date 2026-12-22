@@ -41,7 +41,6 @@ import { DefaultProxyMessagingProvider } from '../messaging-provider/index.js';
  */
 type ProxyConnection = {
     messagePort: MessagePort;
-    handshake: BrowserTypes.WebConnectionProtocol3Handshake;
     agentType: WebDesktopAgentType;
     /** URL loaded into a hidden iframe to establish the connection (WCP2LoadUrl / persisted reconnection). */
     agentUrl?: string;
@@ -319,7 +318,7 @@ async function connectToProxyTarget(
     const response = await awaitWcpResponse(helloMessage, candidate);
 
     if (isWCPHandshake(response.data)) {
-        return { messagePort: response.ports[0], handshake: response.data, agentType: WebDesktopAgentType.ProxyParent };
+        return { messagePort: response.ports[0], agentType: WebDesktopAgentType.ProxyParent };
     }
 
     // WCP2LoadUrl: load the provided URL into a hidden iframe and restart the protocol against it.
@@ -344,7 +343,6 @@ async function connectToAgentUrl(
 
     return {
         messagePort: response.ports[0],
-        handshake: response.data as BrowserTypes.WebConnectionProtocol3Handshake,
         agentType: WebDesktopAgentType.ProxyUrl,
         agentUrl,
     };
@@ -506,9 +504,6 @@ async function createProxyAgent(
         logLevels: params?.logLevels,
     });
 
-    // Inject any channel selector / intent resolver UIs the Desktop Agent asked us to provide.
-    injectUserInterfaces(connection.handshake);
-
     // WCP Step 3: persist connection details so a subsequent navigation/refresh can reconnect.
     setDesktopAgentDetails({
         agentType: connection.agentType,
@@ -523,25 +518,6 @@ async function createProxyAgent(
     connectionLog(`proxy agent created`, LogLevel.DEBUG, proxyAgent);
 
     return proxyAgent;
-}
-
-/**
- * Injects hidden iframes for the channel selector / intent resolver UIs when the Desktop Agent
- * supplies a URL for them in the WCP3Handshake. A boolean `true` indicates the reference UI should
- * be used; as no default reference UI URL is bundled, this is logged and skipped.
- */
-function injectUserInterfaces(handshake: BrowserTypes.WebConnectionProtocol3Handshake): void {
-    injectUserInterface('channel selector', handshake.payload.channelSelectorUrl);
-    injectUserInterface('intent resolver', handshake.payload.intentResolverUrl);
-}
-
-function injectUserInterface(name: string, url: boolean | string): void {
-    if (typeof url === 'string') {
-        connectionLog(`injecting ${name} UI iframe`, LogLevel.DEBUG, url);
-        loadHiddenIframe(url).catch(error => connectionLog(`failed to load ${name} UI iframe`, LogLevel.ERROR, error));
-    } else if (url === true) {
-        connectionLog(`${name} reference UI requested but no default URL is configured; skipping`, LogLevel.WARN);
-    }
 }
 
 /**

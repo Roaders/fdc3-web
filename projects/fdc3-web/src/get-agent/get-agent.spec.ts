@@ -829,7 +829,7 @@ describe('getAgent', () => {
             };
         }
 
-        function handshakeResponse(hello: any, port: MessagePort, payloadOverrides: Record<string, unknown> = {}) {
+        function handshakeResponse(hello: any, port: MessagePort) {
             return {
                 data: {
                     type: 'WCP3Handshake',
@@ -838,7 +838,6 @@ describe('getAgent', () => {
                         fdc3Version: '2.2.0',
                         channelSelectorUrl: false,
                         intentResolverUrl: false,
-                        ...payloadOverrides,
                     },
                 },
                 ports: [port],
@@ -877,18 +876,7 @@ describe('getAgent', () => {
         }
 
         it('should create a proxy agent and persist details on a successful handshake and identity validation', async () => {
-            // Hidden UI iframes asked for in the handshake are loaded best-effort; intercept to avoid real loads.
-            interceptIframeLoad(iframe => setContentWindow(iframe, null));
-
-            mockParent(
-                respondingWindow(hello =>
-                    handshakeResponse(hello, createValidatedPort('success'), {
-                        // exercise both injectUserInterface branches: a URL (string) and the reference-UI flag (true)
-                        channelSelectorUrl: 'https://app.example.com/channel-selector',
-                        intentResolverUrl: true,
-                    }),
-                ),
-            );
+            mockParent(respondingWindow(hello => handshakeResponse(hello, createValidatedPort('success'))));
 
             const agent = await getAgent({ identityUrl: IDENTITY_URL, timeoutMs: 1000 });
 
