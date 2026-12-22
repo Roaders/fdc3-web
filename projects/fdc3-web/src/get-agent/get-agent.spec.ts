@@ -8,15 +8,17 @@
  * or implied. See the License for the specific language governing permissions
  * and limitations under the License. */
 
-import { AgentError, DesktopAgent, LogLevel } from '@finos/fdc3';
+import { AgentError, DesktopAgent, LogLevel, WebDesktopAgentType } from '@finos/fdc3';
 import { Mock } from '@morgan-stanley/ts-mocking-bird';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FDC3_READY_EVENT } from '../constants.js';
 import {
     discoverProxyCandidates,
     generateHelloMessage,
+    getDesktopAgentDetails,
     isWCPHandshake,
     isWCPSuccessResponse,
+    setDesktopAgentDetails,
 } from '../helpers/index.js';
 import { getAgent, resetCachedPromise } from './get-agent.js';
 
@@ -762,6 +764,262 @@ describe('getAgent', () => {
                 global.setTimeout = originalSetTimeout;
                 global.clearTimeout = originalClearTimeout;
             }
+        });
+    });
+
+    describe('WCP connection protocol', () => {
+        const IDENTITY_URL = 'https://app.example.com/';
+
+        let appendChildSpy: ReturnType<typeof vi.spyOn> | undefined;
+
+        beforeEach(() => {
+            (window as any).fdc3 = undefined;
+            resetCachedPromise();
+            window.sessionStorage.clear();
+            appendChildSpy = undefined;
+        });
+
+        afterEach(() => {
+            appendChildSpy?.mockRestore();
+            window.sessionStorage.clear();
+            vi.restoreAllMocks();
+        });
+
+        /**
+         * Creates a MessageChannel whose "Desktop Agent" end (port2) answers a WCP4ValidateAppIdentity
+         * message with the requested WCP5 outcome. port1 is the port handed to the app in the handshake.
+         */
+        function createValidatedPort(outcome: 'success' | 'failure'): MessagePort {
+            const channel = new MessageChannel();
+            channel.port2.start();
+            channel.port2.addEventListener('message', (event: MessageEvent) => {
+                if (event.data?.type !== 'WCP4ValidateAppIdentity') {
+                    return;
+                }
+                const meta = { connectionAttemptUuid: event.data.meta.connectionAttemptUuid, timestamp: new Date() };
+                if (outcome === 'success') {
+                    channel.port2.postMessage({
+                        type: 'WCP5ValidateAppIdentityResponse',
+                        meta,
+                        payload: { appId: 'app-id-one@host', instanceId: 'instance-1', instanceUuid: 'uuid-1' },
+                    });
+                } else {
+                    channel.port2.postMessage({
+                        type: 'WCP5ValidateAppIdentityFailedResponse',
+                        meta,
+                        payload: { message: 'identity rejected' },
+                    });
+                }
+            });
+            return channel.port1;
+        }
+
+        /**
+         * A window-like object whose postMessage answers a WCP1Hello by dispatching the supplied response
+         * as a window 'message' event (as a real Desktop Agent window/iframe would).
+         */
+        function respondingWindow(makeResponse: (hello: any) => { data: any; ports?: any[] }): { postMessage: any } {
+            return {
+                postMessage: (message: any) => {
+                    if (message?.type === 'WCP1Hello') {
+                        const { data, ports } = makeResponse(message);
+                        window.dispatchEvent(new MessageEvent('message', { data, ports: ports ?? [] }));
+                    }
+                },
+            };
+        }
+
+        function handshakeResponse(hello: any, port: MessagePort, payloadOverrides: Record<string, unknown> = {}) {
+            return {
+                data: {
+                    type: 'WCP3Handshake',
+                    meta: { connectionAttemptUuid: hello.meta.connectionAttemptUuid, timestamp: new Date() },
+                    payload: {
+                        fdc3Version: '2.2.0',
+                        channelSelectorUrl: false,
+                        intentResolverUrl: false,
+                        ...payloadOverrides,
+                    },
+                },
+                ports: [port],
+            };
+        }
+
+        function loadUrlResponse(hello: any, iframeUrl: string) {
+            return {
+                data: {
+                    type: 'WCP2LoadUrl',
+                    meta: { connectionAttemptUuid: hello.meta.connectionAttemptUuid, timestamp: new Date() },
+                    payload: { iframeUrl },
+                },
+            };
+        }
+
+        /**
+         * Intercepts hidden-iframe insertion so the iframe "load" can be driven synchronously in the test
+         * (jsdom does not load iframe src). onLoad receives the iframe to configure contentWindow / fire onload.
+         */
+        function interceptIframeLoad(onLoad: (iframe: HTMLIFrameElement) => void): void {
+            appendChildSpy = vi.spyOn(document.body, 'appendChild').mockImplementation((node: any) => {
+                if (node?.tagName === 'IFRAME') {
+                    queueMicrotask(() => onLoad(node as HTMLIFrameElement));
+                }
+                return node;
+            }) as any;
+        }
+
+        function setContentWindow(iframe: HTMLIFrameElement, value: unknown): void {
+            Object.defineProperty(iframe, 'contentWindow', { configurable: true, value });
+        }
+
+        function mockParent(target: { postMessage: any }): void {
+            vi.spyOn(window, 'parent', 'get').mockReturnValue(target as any);
+        }
+
+        it('should create a proxy agent and persist details on a successful handshake and identity validation', async () => {
+            // Hidden UI iframes asked for in the handshake are loaded best-effort; intercept to avoid real loads.
+            interceptIframeLoad(iframe => setContentWindow(iframe, null));
+
+            mockParent(
+                respondingWindow(hello =>
+                    handshakeResponse(hello, createValidatedPort('success'), {
+                        // exercise both injectUserInterface branches: a URL (string) and the reference-UI flag (true)
+                        channelSelectorUrl: 'https://app.example.com/channel-selector',
+                        intentResolverUrl: true,
+                    }),
+                ),
+            );
+
+            const agent = await getAgent({ identityUrl: IDENTITY_URL, timeoutMs: 1000 });
+
+            expect(agent).toBeDefined();
+
+            // WCP step 3: connection details persisted so a later navigation/refresh can reconnect.
+            const persisted = getDesktopAgentDetails(IDENTITY_URL);
+            expect(persisted).toMatchObject({
+                agentType: WebDesktopAgentType.ProxyParent,
+                identityUrl: IDENTITY_URL,
+                appId: 'app-id-one@host',
+                instanceId: 'instance-1',
+                instanceUuid: 'uuid-1',
+            });
+        });
+
+        it('should load a WCP2LoadUrl into a hidden iframe and complete the handshake against it', async () => {
+            const agentUrl = 'https://agent.example.com/';
+
+            // The iframe loaded from the WCP2LoadUrl answers the (second) WCP1Hello with a handshake.
+            interceptIframeLoad(iframe => {
+                setContentWindow(
+                    iframe,
+                    respondingWindow(hello => handshakeResponse(hello, createValidatedPort('success'))),
+                );
+                iframe.onload?.(new Event('load'));
+            });
+
+            // The parent answers the first WCP1Hello with a WCP2LoadUrl pointing at the agent URL.
+            mockParent(respondingWindow(hello => loadUrlResponse(hello, agentUrl)));
+
+            const agent = await getAgent({ identityUrl: IDENTITY_URL, timeoutMs: 1000 });
+
+            expect(agent).toBeDefined();
+            // agentType for a URL-loaded proxy is persisted as ProxyUrl, along with the loaded agent URL.
+            expect(getDesktopAgentDetails(IDENTITY_URL)).toMatchObject({
+                agentType: WebDesktopAgentType.ProxyUrl,
+                agentUrl,
+            });
+        });
+
+        it('should reject with ErrorOnConnect when the hidden iframe provides no contentWindow', async () => {
+            // Reconnect path: stored agentUrl skips discovery and loads the URL directly into a hidden iframe.
+            setDesktopAgentDetails({
+                agentType: WebDesktopAgentType.ProxyUrl,
+                identityUrl: IDENTITY_URL,
+                actualUrl: IDENTITY_URL,
+                agentUrl: 'https://agent.example.com/',
+                appId: 'app-id-one@host',
+                instanceId: 'instance-1',
+                instanceUuid: 'uuid-1',
+            });
+
+            interceptIframeLoad(iframe => {
+                setContentWindow(iframe, null);
+                iframe.onload?.(new Event('load'));
+            });
+
+            await expect(getAgent({ identityUrl: IDENTITY_URL, timeoutMs: 1000 })).rejects.toBe(
+                AgentError.ErrorOnConnect,
+            );
+        });
+
+        it('should reject with ErrorOnConnect when the hidden iframe errors', async () => {
+            setDesktopAgentDetails({
+                agentType: WebDesktopAgentType.ProxyUrl,
+                identityUrl: IDENTITY_URL,
+                actualUrl: IDENTITY_URL,
+                agentUrl: 'https://agent.example.com/',
+                appId: 'app-id-one@host',
+                instanceId: 'instance-1',
+                instanceUuid: 'uuid-1',
+            });
+
+            interceptIframeLoad(iframe => iframe.onerror?.(new Event('error')));
+
+            await expect(getAgent({ identityUrl: IDENTITY_URL, timeoutMs: 1000 })).rejects.toBe(
+                AgentError.ErrorOnConnect,
+            );
+        });
+
+        it('should reconnect to a preload agent when prior details indicate a Preload connection', async () => {
+            setDesktopAgentDetails({
+                agentType: WebDesktopAgentType.Preload,
+                identityUrl: IDENTITY_URL,
+                actualUrl: IDENTITY_URL,
+                appId: 'app-id-one@host',
+                instanceId: 'instance-1',
+                instanceUuid: 'uuid-1',
+            });
+
+            (window as any).fdc3 = mockAgent;
+
+            const agent = await getAgent({ identityUrl: IDENTITY_URL, timeoutMs: 1000 });
+
+            expect(agent).toBe(mockAgent);
+        });
+
+        it('should restart the handshake against a Window returned by failover and create a proxy agent', async () => {
+            const originalWindow = global.Window;
+            class FakeWindow {
+                public static [Symbol.hasInstance]() {
+                    return true;
+                }
+
+                public postMessage = respondingWindow(hello => handshakeResponse(hello, createValidatedPort('success')))
+                    .postMessage;
+            }
+            (global as any).Window = FakeWindow;
+
+            try {
+                const failover = vi.fn().mockResolvedValue(new FakeWindow());
+
+                const agent = await getAgent({ identityUrl: IDENTITY_URL, failover, timeoutMs: 50 });
+
+                expect(agent).toBeDefined();
+                expect(failover).toHaveBeenCalled();
+                expect(getDesktopAgentDetails(IDENTITY_URL)).toMatchObject({
+                    agentType: WebDesktopAgentType.Failover,
+                });
+            } finally {
+                (global as any).Window = originalWindow;
+            }
+        });
+
+        it('should reject with InvalidFailover when failover returns an unsupported result', async () => {
+            const failover = vi.fn().mockResolvedValue(42 as any);
+
+            await expect(getAgent({ identityUrl: IDENTITY_URL, failover, timeoutMs: 10 })).rejects.toBe(
+                AgentError.InvalidFailover,
+            );
         });
     });
 });

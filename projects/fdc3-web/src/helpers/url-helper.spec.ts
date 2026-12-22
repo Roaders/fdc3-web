@@ -10,7 +10,7 @@
 
 import { Mock, proxyModule, registerMock, setupFunction } from '@morgan-stanley/ts-mocking-bird';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { decodeUUUrl, generateUUUrl, urlContainsAllElements } from './url-helper.js';
+import { appIdentityOriginsMatch, decodeUUUrl, generateUUUrl, urlContainsAllElements } from './url-helper.js';
 import * as helpersImport from './uuid.helper.js';
 
 vi.mock('./uuid.helper.js', async () => {
@@ -190,5 +190,35 @@ describe(`urlContainsAllElements`, () => {
                 });
             });
         });
+    });
+});
+
+describe(`appIdentityOriginsMatch`, () => {
+    it(`should return true when identity and actual urls share an origin and no message origin is supplied`, () => {
+        expect(appIdentityOriginsMatch('https://example.com/identity', 'https://example.com/actual')).toBe(true);
+    });
+
+    it(`should return true when the message origin matches the shared origin`, () => {
+        expect(
+            appIdentityOriginsMatch(
+                'https://example.com/identity',
+                'https://example.com/actual',
+                'https://example.com',
+            ),
+        ).toBe(true);
+    });
+
+    it(`should return false when the message origin differs from the shared origin`, () => {
+        expect(
+            appIdentityOriginsMatch('https://example.com/identity', 'https://example.com/actual', 'https://evil.com'),
+        ).toBe(false);
+    });
+
+    it(`should return false when identity and actual urls have different origins`, () => {
+        expect(appIdentityOriginsMatch('https://example.com', 'https://other.com')).toBe(false);
+    });
+
+    it(`should return false when a url is malformed`, () => {
+        expect(appIdentityOriginsMatch('not a url', 'https://example.com')).toBe(false);
     });
 });

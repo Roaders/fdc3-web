@@ -9,7 +9,7 @@
  * and limitations under the License. */
 
 import { DESKTOP_AGENT_SESSION_STORAGE_KEY_PREFIX, DesktopAgentDetails, WebDesktopAgentType } from '@finos/fdc3';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { getDesktopAgentDetails, setDesktopAgentDetails } from './session-storage.helper.js';
 
 describe('session-storage.helper', () => {
@@ -60,5 +60,17 @@ describe('session-storage.helper', () => {
     it('should return undefined when stored data is corrupt', () => {
         window.sessionStorage.setItem(DESKTOP_AGENT_SESSION_STORAGE_KEY_PREFIX, '{ not json');
         expect(getDesktopAgentDetails('https://my-app.com')).toBeUndefined();
+    });
+
+    it('should not throw when sessionStorage is unavailable while persisting', () => {
+        const setItemSpy = vi.spyOn(window.sessionStorage, 'setItem').mockImplementation(() => {
+            throw new Error('storage unavailable');
+        });
+
+        try {
+            expect(() => setDesktopAgentDetails(detailsForApp('https://my-app.com'))).not.toThrow();
+        } finally {
+            setItemSpy.mockRestore();
+        }
     });
 });
