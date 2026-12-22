@@ -194,8 +194,10 @@ describe(`urlContainsAllElements`, () => {
 });
 
 describe(`appIdentityOriginsMatch`, () => {
-    it(`should return true when identity and actual urls share an origin and no message origin is supplied`, () => {
-        expect(appIdentityOriginsMatch('https://example.com/identity', 'https://example.com/actual')).toBe(true);
+    it(`should return false when no message origin is supplied, as all three origins must match`, () => {
+        expect(appIdentityOriginsMatch('https://example.com/identity', 'https://example.com/actual', undefined)).toBe(
+            false,
+        );
     });
 
     it(`should return true when the message origin matches the shared origin`, () => {
@@ -215,10 +217,10 @@ describe(`appIdentityOriginsMatch`, () => {
     });
 
     it(`should return false when identity and actual urls have different origins`, () => {
-        expect(appIdentityOriginsMatch('https://example.com', 'https://other.com')).toBe(false);
+        expect(appIdentityOriginsMatch('https://example.com', 'https://other.com', 'https://example.com')).toBe(false);
     });
 
     it(`should return false when a url is malformed`, () => {
-        expect(appIdentityOriginsMatch('not a url', 'https://example.com')).toBe(false);
+        expect(appIdentityOriginsMatch('not a url', 'https://example.com', 'https://example.com')).toBe(false);
     });
 });

@@ -9,7 +9,7 @@
  * and limitations under the License. */
 
 import { AgentError, DesktopAgent, LogLevel, WebDesktopAgentType } from '@finos/fdc3';
-import { Mock } from '@morgan-stanley/ts-mocking-bird';
+import { Mock, setupFunction } from '@morgan-stanley/ts-mocking-bird';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FDC3_READY_EVENT } from '../constants.js';
 import {
@@ -21,6 +21,19 @@ import {
     setDesktopAgentDetails,
 } from '../helpers/index.js';
 import { getAgent, resetCachedPromise } from './get-agent.js';
+
+/**
+ * Creates a mock DesktopAgent with the methods getAgent uses to recognise a DesktopAgent returned by a
+ * failover function and to read the identity it persists.
+ */
+function createMockDesktopAgent(): DesktopAgent {
+    return Mock.create<DesktopAgent>().setup(
+        setupFunction('getInfo', () =>
+            Promise.resolve({ appMetadata: { appId: 'failover-app', instanceId: 'failover-instance' } } as any),
+        ),
+        setupFunction('broadcast', () => Promise.resolve()),
+    ).mock;
+}
 
 describe('getAgent', () => {
     // Mock agent to be used in tests
@@ -38,6 +51,8 @@ describe('getAgent', () => {
     beforeEach(() => {
         // Create a mock desktop agent
         mockAgent = Mock.create<DesktopAgent>().mock;
+        // connection details persisted by a previous test would otherwise limit discovery
+        window.sessionStorage.clear();
 
         // Track event listener additions and removals
         eventListenersAdded = [];
@@ -164,7 +179,7 @@ describe('getAgent', () => {
         (window as any).fdc3 = undefined;
 
         // Create a mock failover function
-        const fallbackAgent = Mock.create<DesktopAgent>().mock;
+        const fallbackAgent = createMockDesktopAgent();
         const mockFailover = vi.fn().mockReturnValue(fallbackAgent);
 
         // Act - call getAgent with the failover function
@@ -225,9 +240,10 @@ describe('getAgent', () => {
         (window as any).fdc3 = mockAgent;
         window.dispatchEvent(new Event(FDC3_READY_EVENT));
 
-        // Verify event listeners were removed
-        const fdc3ReadyListenersRemoved = eventListenersRemoved.filter(e => e.type === FDC3_READY_EVENT);
-        expect(fdc3ReadyListenersAdded.length).toBe(fdc3ReadyListenersRemoved.length);
+        // Verify every fdc3Ready listener added by this call was removed
+        fdc3ReadyListenersAdded.forEach(added =>
+            expect(eventListenersRemoved.some(removed => removed.listener === added.listener)).toBe(true),
+        );
     });
 
     it('should restart the WCP handshake against a Window returned by the failover function', async () => {
@@ -243,6 +259,7 @@ describe('getAgent', () => {
             }
 
             public postMessage = vi.fn();
+            public window = this;
         }
         // Create a mock Window object and a failover function that returns it
         const mockWindow = new Window();
@@ -299,7 +316,7 @@ describe('getAgent', () => {
         resetCachedPromise();
 
         // Create a mock agent and failover function
-        const fallbackAgent = Mock.create<DesktopAgent>().mock;
+        const fallbackAgent = createMockDesktopAgent();
         const mockFailover = vi.fn().mockReturnValue(fallbackAgent);
 
         // Define the identity URL to test
@@ -871,6 +888,12 @@ describe('getAgent', () => {
             Object.defineProperty(iframe, 'contentWindow', { configurable: true, value });
         }
 
+        function makeWindow<T extends object>(target: T): T & { window: unknown } {
+            const windowLike = target as T & { window: unknown };
+            windowLike.window = windowLike;
+            return windowLike;
+        }
+
         function mockParent(target: { postMessage: any }): void {
             vi.spyOn(window, 'parent', 'get').mockReturnValue(target as any);
         }
@@ -918,8 +941,9 @@ describe('getAgent', () => {
             });
         });
 
-        it('should reject with ErrorOnConnect when the hidden iframe provides no contentWindow', async () => {
+        it('should reject with AgentNotFound when a persisted agentUrl iframe provides no contentWindow', async () => {
             // Reconnect path: stored agentUrl skips discovery and loads the URL directly into a hidden iframe.
+            // WCP step 1.1: if the persisted data fails to establish a connection, reject with AgentNotFound.
             setDesktopAgentDetails({
                 agentType: WebDesktopAgentType.ProxyUrl,
                 identityUrl: IDENTITY_URL,
@@ -936,11 +960,11 @@ describe('getAgent', () => {
             });
 
             await expect(getAgent({ identityUrl: IDENTITY_URL, timeoutMs: 1000 })).rejects.toBe(
-                AgentError.ErrorOnConnect,
+                AgentError.AgentNotFound,
             );
         });
 
-        it('should reject with ErrorOnConnect when the hidden iframe errors', async () => {
+        it('should reject with AgentNotFound when a persisted agentUrl iframe errors', async () => {
             setDesktopAgentDetails({
                 agentType: WebDesktopAgentType.ProxyUrl,
                 identityUrl: IDENTITY_URL,
@@ -954,8 +978,238 @@ describe('getAgent', () => {
             interceptIframeLoad(iframe => iframe.onerror?.(new Event('error')));
 
             await expect(getAgent({ identityUrl: IDENTITY_URL, timeoutMs: 1000 })).rejects.toBe(
+                AgentError.AgentNotFound,
+            );
+        });
+
+        it('should reject with ErrorOnConnect when a discovered WCP2LoadUrl iframe provides no contentWindow', async () => {
+            interceptIframeLoad(iframe => {
+                setContentWindow(iframe, null);
+                iframe.onload?.(new Event('load'));
+            });
+            mockParent(respondingWindow(hello => loadUrlResponse(hello, 'https://agent.example.com/')));
+
+            await expect(getAgent({ identityUrl: IDENTITY_URL, timeoutMs: 1000 })).rejects.toBe(
                 AgentError.ErrorOnConnect,
             );
+        });
+
+        it('should reject with ErrorOnConnect when a WCP2LoadUrl iframe does not respond within the new timeout', async () => {
+            interceptIframeLoad(iframe => {
+                setContentWindow(iframe, makeWindow({ postMessage: vi.fn() }));
+                iframe.onload?.(new Event('load'));
+            });
+            mockParent(respondingWindow(hello => loadUrlResponse(hello, 'https://agent.example.com/')));
+
+            await expect(getAgent({ identityUrl: IDENTITY_URL, timeoutMs: 20 })).rejects.toBe(
+                AgentError.ErrorOnConnect,
+            );
+        });
+
+        it('should stop the discovery timeout when a WCP2LoadUrl is received so a slow iframe can still connect', async () => {
+            const timeoutMs = 20;
+
+            // the iframe takes longer to load than the discovery timeout
+            interceptIframeLoad(iframe =>
+                setTimeout(() => {
+                    setContentWindow(
+                        iframe,
+                        respondingWindow(hello => handshakeResponse(hello, createValidatedPort('success'))),
+                    );
+                    iframe.onload?.(new Event('load'));
+                }, timeoutMs * 3),
+            );
+            mockParent(respondingWindow(hello => loadUrlResponse(hello, 'https://agent.example.com/')));
+
+            const agent = await getAgent({ identityUrl: IDENTITY_URL, timeoutMs });
+
+            expect(agent).toBeDefined();
+            expect(getDesktopAgentDetails(IDENTITY_URL)).toMatchObject({ agentType: WebDesktopAgentType.ProxyUrl });
+        });
+
+        it('should ignore responses from other candidates once the first correct response is received', async () => {
+            const lateHandshake = vi.fn();
+            let helloFromApp: any;
+
+            interceptIframeLoad(iframe => {
+                // a second candidate answers late with a handshake while the iframe is loading - it must be ignored
+                const { data, ports } = handshakeResponse(helloFromApp, createValidatedPort('failure'));
+                window.dispatchEvent(new MessageEvent('message', { data, ports }));
+                lateHandshake();
+
+                setContentWindow(
+                    iframe,
+                    respondingWindow(hello => handshakeResponse(hello, createValidatedPort('success'))),
+                );
+                iframe.onload?.(new Event('load'));
+            });
+            mockParent(
+                respondingWindow(hello => {
+                    helloFromApp = hello;
+                    return loadUrlResponse(hello, 'https://agent.example.com/');
+                }),
+            );
+
+            const agent = await getAgent({ identityUrl: IDENTITY_URL, timeoutMs: 1000 });
+
+            // had the late handshake been accepted, identity validation would have failed with AccessDenied
+            expect(lateHandshake).toHaveBeenCalled();
+            expect(agent).toBeDefined();
+            expect(getDesktopAgentDetails(IDENTITY_URL)).toMatchObject({ agentType: WebDesktopAgentType.ProxyUrl });
+        });
+
+        it('should reject with AgentNotFound without running failover when a persisted ProxyParent cannot be found', async () => {
+            setDesktopAgentDetails({
+                agentType: WebDesktopAgentType.ProxyParent,
+                identityUrl: IDENTITY_URL,
+                actualUrl: IDENTITY_URL,
+                appId: 'app-id-one@host',
+                instanceId: 'instance-1',
+                instanceUuid: 'uuid-1',
+            });
+            const failover = vi.fn();
+
+            await expect(getAgent({ identityUrl: IDENTITY_URL, failover, timeoutMs: 10 })).rejects.toBe(
+                AgentError.AgentNotFound,
+            );
+            expect(failover).not.toHaveBeenCalled();
+        });
+
+        it('should reject with AgentNotFound when a persisted Preload agent is no longer present', async () => {
+            setDesktopAgentDetails({
+                agentType: WebDesktopAgentType.Preload,
+                identityUrl: IDENTITY_URL,
+                actualUrl: IDENTITY_URL,
+                appId: 'app-id-one@host',
+                instanceId: 'instance-1',
+                instanceUuid: 'instance-1',
+            });
+
+            await expect(getAgent({ identityUrl: IDENTITY_URL, timeoutMs: 10 })).rejects.toBe(AgentError.AgentNotFound);
+        });
+
+        it('should send the persisted instanceId and instanceUuid when reconnecting to a ProxyParent', async () => {
+            setDesktopAgentDetails({
+                agentType: WebDesktopAgentType.ProxyParent,
+                identityUrl: IDENTITY_URL,
+                actualUrl: IDENTITY_URL,
+                appId: 'app-id-one@host',
+                instanceId: 'instance-1',
+                instanceUuid: 'uuid-1',
+            });
+
+            const channel = new MessageChannel();
+            channel.port2.start();
+            const validateMessage = new Promise<any>(resolve =>
+                channel.port2.addEventListener('message', event => {
+                    resolve(event.data);
+                    channel.port2.postMessage({
+                        type: 'WCP5ValidateAppIdentityResponse',
+                        meta: { connectionAttemptUuid: event.data.meta.connectionAttemptUuid, timestamp: new Date() },
+                        payload: { appId: 'app-id-one@host', instanceId: 'instance-1', instanceUuid: 'uuid-1' },
+                    });
+                }),
+            );
+            mockParent(respondingWindow(hello => handshakeResponse(hello, channel.port1)));
+
+            await getAgent({ identityUrl: IDENTITY_URL, timeoutMs: 1000 });
+
+            expect((await validateMessage).payload).toMatchObject({ instanceId: 'instance-1', instanceUuid: 'uuid-1' });
+        });
+
+        it('should skip discovery and run the failover function when the persisted agentType is Failover', async () => {
+            setDesktopAgentDetails({
+                agentType: WebDesktopAgentType.Failover,
+                identityUrl: IDENTITY_URL,
+                actualUrl: IDENTITY_URL,
+                appId: 'app-id-one@host',
+                instanceId: 'instance-1',
+                instanceUuid: 'uuid-1',
+            });
+            const parent = { postMessage: vi.fn() };
+            mockParent(parent);
+            const fallbackAgent = createMockDesktopAgent();
+            const failover = vi.fn().mockResolvedValue(fallbackAgent);
+
+            const agent = await getAgent({ identityUrl: IDENTITY_URL, failover, timeoutMs: 1000 });
+
+            expect(agent).toBe(fallbackAgent);
+            expect(parent.postMessage).not.toHaveBeenCalled();
+        });
+
+        it('should persist DesktopAgentDetails for a discovered Desktop Agent Preload', async () => {
+            (window as any).fdc3 = createMockDesktopAgent();
+
+            await getAgent({ identityUrl: IDENTITY_URL, timeoutMs: 1000 });
+
+            await vi.waitFor(() =>
+                expect(getDesktopAgentDetails(IDENTITY_URL)).toMatchObject({
+                    agentType: WebDesktopAgentType.Preload,
+                    appId: 'failover-app',
+                    instanceId: 'failover-instance',
+                }),
+            );
+        });
+
+        it('should persist DesktopAgentDetails for a DesktopAgent returned by failover', async () => {
+            const failover = vi.fn().mockResolvedValue(createMockDesktopAgent());
+
+            await getAgent({ identityUrl: IDENTITY_URL, failover, timeoutMs: 10 });
+
+            await vi.waitFor(() =>
+                expect(getDesktopAgentDetails(IDENTITY_URL)).toMatchObject({
+                    agentType: WebDesktopAgentType.Failover,
+                    appId: 'failover-app',
+                }),
+            );
+        });
+
+        it('should treat a cross-origin WindowProxy returned by failover as a window rather than a DesktopAgent', async () => {
+            // A cross-origin WindowProxy is not `instanceof Window` and throws on access to most properties,
+            // but exposes `window` (itself) and `postMessage`.
+            const crossOriginWindow: any = new Proxy(
+                {},
+                {
+                    get(_target, property) {
+                        // the HTML spec exposes `then` and well-known symbols as undefined on cross-origin windows
+                        if (property === 'then' || typeof property === 'symbol') {
+                            return undefined;
+                        }
+                        if (property === 'window') {
+                            return crossOriginWindow;
+                        }
+                        if (property === 'postMessage') {
+                            return respondingWindow(hello => handshakeResponse(hello, createValidatedPort('success')))
+                                .postMessage;
+                        }
+                        throw new DOMException('Blocked a frame from accessing a cross-origin frame.', 'SecurityError');
+                    },
+                },
+            );
+            const failover = vi.fn().mockResolvedValue(crossOriginWindow);
+
+            const agent = await getAgent({ identityUrl: IDENTITY_URL, failover, timeoutMs: 50 });
+
+            // compared directly: vitest's matchers read properties that a cross-origin window does not expose
+            expect(agent === crossOriginWindow).toBe(false);
+            expect(agent).toBeDefined();
+            expect(getDesktopAgentDetails(IDENTITY_URL)).toMatchObject({ agentType: WebDesktopAgentType.Failover });
+        });
+
+        it('should reject with InvalidFailover when failover returns an object that is not a DesktopAgent', async () => {
+            const failover = vi.fn().mockResolvedValue({ notAnAgent: true });
+
+            await expect(getAgent({ identityUrl: IDENTITY_URL, failover, timeoutMs: 10 })).rejects.toBe(
+                AgentError.InvalidFailover,
+            );
+        });
+
+        it('should clear the cached promise after a failed attempt so that getAgent can be retried', async () => {
+            await expect(getAgent({ identityUrl: IDENTITY_URL, timeoutMs: 10 })).rejects.toBe(AgentError.AgentNotFound);
+
+            (window as any).fdc3 = mockAgent;
+
+            await expect(getAgent({ identityUrl: IDENTITY_URL, timeoutMs: 10 })).resolves.toBe(mockAgent);
         });
 
         it('should reconnect to a preload agent when prior details indicate a Preload connection', async () => {
@@ -984,6 +1238,8 @@ describe('getAgent', () => {
 
                 public postMessage = respondingWindow(hello => handshakeResponse(hello, createValidatedPort('success')))
                     .postMessage;
+
+                public window = this;
             }
             (global as any).Window = FakeWindow;
 

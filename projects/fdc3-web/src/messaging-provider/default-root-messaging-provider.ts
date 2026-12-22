@@ -60,6 +60,18 @@ export class DefaultRootMessagingProvider implements IRootMessagingProvider {
     }
 
     /**
+     * Closes the MessagePort for the given channel so no further messages are sent or received on it.
+     * Messages already posted on the port (e.g. a WCP5ValidateAppIdentityFailedResponse) are still delivered.
+     */
+    public closeChannel(channelId: string): void {
+        this.messageChannels[channelId]?.close();
+
+        delete this.messageChannels[channelId];
+        delete this.windowsByChannelId[channelId];
+        delete this.channelOrigins[channelId];
+    }
+
+    /**
      * responds to hello messages from proxy agents that are trying to establish communication
      * for each hello message received a new channelId is generated and a corresponding Message channel
      * one port is returned to the source app. The other is added to the lookup with the channel id as the key

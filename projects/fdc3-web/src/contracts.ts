@@ -200,6 +200,13 @@ export interface IRootMessagingProvider<
      */
     publish(message: IRootOutgoingMessageEnvelope): void;
     subscribe(callback: IncomingMessageCallback<IRootIncomingMessageEnvelope<T>>): void;
+    /**
+     * Closes the channel (MessageChannel) to a proxy agent and stops delivering its messages.
+     * Called after an app's identity is rejected (the Browser-Resident Desktop Agent spec requires the
+     * MessageChannel to be closed) and when a reconnecting window's previous channel is superseded.
+     * Optional so that existing custom messaging providers continue to work.
+     */
+    closeChannel?(channelId: string): void;
 }
 
 /**

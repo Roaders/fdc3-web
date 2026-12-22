@@ -9,22 +9,42 @@
  * and limitations under the License. */
 
 import { DESKTOP_AGENT_SESSION_STORAGE_KEY_PREFIX, DesktopAgentDetails, SessionStorageFormat } from '@finos/fdc3';
+import { generateUUID } from './uuid.helper.js';
 
 /**
  * Helpers for persisting and retrieving `DesktopAgentDetails` records in SessionStorage as
- * described by steps 1.1 and 3 of the FDC3 Web Connection Protocol. Records are keyed by the
- * `identityUrl` of the app so that multiple apps (or identities) sharing a window do not collide.
+ * described by steps 1.1 and 3 of the FDC3 Web Connection Protocol.
+ *
+ * SessionStorage is shared by same-origin iframes within a window, so (per the getAgent reference
+ * "Persisted Connection Data" section) records are scoped to the browsing context by including
+ * `window.name` in the storage key, assigning a UUID as the name if the context has none. Within
+ * that key records are stored in `SessionStorageFormat`, keyed by the app's `identityUrl`.
  *
  * @see https://fdc3.finos.org/docs/api/specs/webConnectionProtocol
+ * @see https://fdc3.finos.org/docs/api/ref/GetAgent#persisted-connection-data
  */
+
+/**
+ * Returns the SessionStorage key for this browsing context, naming the context with a UUID if it is
+ * not already named. `window.name` is stable across same-origin navigations, so the key survives the
+ * navigation/refresh events that persistence exists to handle.
+ */
+export function getDesktopAgentDetailsStorageKey(): string {
+    if (!window.name) {
+        window.name = generateUUID();
+    }
+
+    return `${DESKTOP_AGENT_SESSION_STORAGE_KEY_PREFIX}-${window.name}`;
+}
 
 function readStore(): SessionStorageFormat {
     try {
-        const raw = window.sessionStorage.getItem(DESKTOP_AGENT_SESSION_STORAGE_KEY_PREFIX);
+        const raw = window.sessionStorage.getItem(getDesktopAgentDetailsStorageKey());
         if (raw == null) {
             return {};
         }
-        return JSON.parse(raw) as SessionStorageFormat;
+        const parsed = JSON.parse(raw);
+        return parsed != null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
     } catch {
         // SessionStorage may be unavailable (e.g. sandboxed iframe) or contain corrupt data.
         return {};
@@ -33,7 +53,7 @@ function readStore(): SessionStorageFormat {
 
 /**
  * Returns any previously persisted connection details for the supplied identity URL, or undefined
- * if none exist (i.e. this is the first connection attempt within this window's lifetime).
+ * if none exist (i.e. this is the first connection attempt within this browsing context's lifetime).
  */
 export function getDesktopAgentDetails(identityUrl: string): DesktopAgentDetails | undefined {
     return readStore()[identityUrl];
@@ -46,8 +66,8 @@ export function getDesktopAgentDetails(identityUrl: string): DesktopAgentDetails
 export function setDesktopAgentDetails(details: DesktopAgentDetails): void {
     try {
         const store = readStore();
-        store[details.identityUrl] = details;
-        window.sessionStorage.setItem(DESKTOP_AGENT_SESSION_STORAGE_KEY_PREFIX, JSON.stringify(store));
+        store[details.identityUrl ?? details.actualUrl ?? window.location.href] = details;
+        window.sessionStorage.setItem(getDesktopAgentDetailsStorageKey(), JSON.stringify(store));
     } catch {
         // SessionStorage may be unavailable; persistence is best-effort and its absence only means
         // that a future reconnection will be treated as a brand new connection.

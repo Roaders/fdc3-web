@@ -47,6 +47,25 @@ type ProxyConnection = {
 };
 
 /**
+ * The outcome of the discovery step (WCP step 1.2): either a Desktop Agent Preload interface was found,
+ * or the first correct response was received from a candidate window (a WCP3Handshake carrying a
+ * MessagePort, or a WCP2LoadUrl asking for an agent URL to be loaded into a hidden iframe).
+ */
+type DiscoveryResult =
+    | { kind: 'preload'; agent: DesktopAgent }
+    | { kind: 'handshake'; messagePort: MessagePort }
+    | { kind: 'loadUrl'; iframeUrl: string };
+
+type DiscoveryOptions = {
+    /** look for a Desktop Agent Preload interface at window.fdc3 / via the fdc3Ready event */
+    preload: boolean;
+    /** windows to send a WCP1Hello to. An empty array disables Desktop Agent Proxy discovery */
+    candidates: Window[];
+    /** only accept responses whose MessageEvent.source is this window (when the event has a source) */
+    expectedSource?: Window;
+};
+
+/**
  * subsequent calls to getAgent just return this promise.
  * The first call to get agent "wins" and it's parameters are used to create the agent.
  * any parameters on subsequent calls are ignored
@@ -97,9 +116,18 @@ export const getAgent: GetAgentType = async (params?: GetAgentParams): Promise<D
         return agentPromise;
     }
 
-    agentPromise = getAgentImpl(params);
+    const promise = getAgentImpl(params);
+    agentPromise = promise;
 
-    return agentPromise;
+    // If the connection attempt fails the cached promise is cleared, allowing the app to call getAgent()
+    // again to retry (getAgent reference: "Promise Caching")
+    promise.catch(() => {
+        if (agentPromise === promise) {
+            agentPromise = undefined;
+        }
+    });
+
+    return promise;
 };
 
 // Default loggers - will be configured with user options when getAgent is called
@@ -117,273 +145,294 @@ const getAgentImpl: GetAgentType = async (params?: GetAgentParams): Promise<Desk
     proxyLog(`getAgent called with params:`, LogLevel.DEBUG, params);
 
     const identityUrl = params?.identityUrl ?? window.location.href;
+    const timeoutMs = params?.timeoutMs ?? DEFAULT_AGENT_DISCOVERY_TIMEOUT;
 
     // WCP Step 1.1: Check SessionStorage for details of a prior connection (e.g. before a navigation
     // or refresh event). When present these are used to reconnect to the same agent and reclaim the
     // same instanceId, and to limit discovery to the previously used mechanism.
     const storedDetails = getDesktopAgentDetails(identityUrl);
+
     if (storedDetails != null) {
         connectionLog(`found persisted DesktopAgentDetails for ${identityUrl}`, LogLevel.DEBUG, storedDetails);
+
+        const reconnection = reconnect(storedDetails, identityUrl, timeoutMs, params);
+
+        if (reconnection != null) {
+            return reconnection;
+        }
     }
 
-    const existingAgent = await discoverAgent(identityUrl, params, storedDetails);
+    // WCP Step 1.2: discover Desktop Agent Preload and Desktop Agent Proxy interfaces in parallel
+    const helloMessage = createHelloMessage(identityUrl, params);
+    const discovered = await discoverInterface(helloMessage, timeoutMs, {
+        preload: true,
+        candidates: discoverProxyCandidates(),
+    });
 
-    if (existingAgent != null) {
-        return existingAgent;
+    if (discovered != null) {
+        return connectToDiscoveredInterface(
+            discovered,
+            helloMessage,
+            WebDesktopAgentType.ProxyParent,
+            identityUrl,
+            timeoutMs,
+            params,
+            storedDetails,
+        );
     }
 
-    if (typeof params?.failover === 'function') {
-        return runFailover(identityUrl, params, storedDetails);
+    if (params?.failover != null) {
+        return runFailover(identityUrl, timeoutMs, params, storedDetails);
     }
 
-    proxyLog(`rejecting as no agent found and no failover function provided`, LogLevel.ERROR);
+    connectionLog(`rejecting as no agent found and no failover function provided`, LogLevel.ERROR);
     return Promise.reject(AgentError.AgentNotFound);
 };
 
 /**
- * Attempts to discover a Desktop Agent, limiting the discovery mechanism to the one previously used
- * when reconnecting (per WCP step 1.2).
+ * Reconnects using persisted DesktopAgentDetails (WCP step 1.1), limiting discovery to the mechanism
+ * previously used or skipping discovery entirely when an agentUrl was persisted. If the persisted data
+ * fails to establish a connection the returned promise rejects with AgentError.AgentNotFound.
+ * Returns undefined if the persisted agentType is not recognized, in which case it is ignored.
  */
-async function discoverAgent(
+function reconnect(
+    storedDetails: DesktopAgentDetails,
     identityUrl: string,
+    timeoutMs: number,
     params: GetAgentParams | undefined,
-    storedDetails: DesktopAgentDetails | undefined,
-): Promise<DesktopAgent | undefined> {
-    switch (storedDetails?.agentType) {
+): Promise<DesktopAgent> | undefined {
+    const helloMessage = createHelloMessage(identityUrl, params);
+
+    switch (storedDetails.agentType) {
+        case WebDesktopAgentType.Failover:
+            // the connection was previously provided by the failover function, so skip discovery and run it again
+            if (params?.failover != null) {
+                return runFailover(identityUrl, timeoutMs, params, storedDetails);
+            }
+            connectionLog(`persisted connection used a failover function but none was provided`, LogLevel.ERROR);
+            return Promise.reject(AgentError.AgentNotFound);
+
         case WebDesktopAgentType.Preload:
-            return waitForPreloadAgent(params?.timeoutMs);
         case WebDesktopAgentType.ProxyParent:
         case WebDesktopAgentType.ProxyUrl:
-            return waitForProxyAgent(identityUrl, params, storedDetails);
+            return reconnectViaDiscovery(storedDetails, helloMessage, identityUrl, timeoutMs, params);
+
         default:
-            // No (or non-discovery) prior connection - look for both interface types in parallel.
-            return Promise.race([
-                waitForPreloadAgent(params?.timeoutMs),
-                waitForProxyAgent(identityUrl, params, storedDetails),
-            ]);
+            connectionLog(
+                `ignoring persisted DesktopAgentDetails with unknown agentType`,
+                LogLevel.WARN,
+                storedDetails,
+            );
+            return undefined;
     }
 }
 
-// timeout reference so we can clean it up later
-let fdc3ReadyTimeOut: number | undefined;
-
-// We keep a reference to the event handler here so we can unsubscribe from any function
-let onFdc3Ready: (() => void) | undefined;
-
-/**
- * This function is called when we have resolved an agent interface
- * It removes all event listeners and clears all timeouts
- */
-function cleanUp(): void {
-    connectionLog(`cleanUp called`, LogLevel.DEBUG);
-    if (fdc3ReadyTimeOut != null) {
-        clearTimeout(fdc3ReadyTimeOut);
-    }
-
-    if (onFdc3Ready != null) {
-        window.removeEventListener(FDC3_READY_EVENT, onFdc3Ready);
-    }
-
-    if (windowHelloListeners != null) {
-        windowHelloListeners.forEach(listener => {
-            window.removeEventListener('message', listener);
-        });
-    }
-
-    windowHelloListeners = undefined;
-}
-
-/**
- * This function returns the desktop agent at window.fdc3 if it has been set.
- * If it has not been set it waits for the fdc3Ready event and then returns window.fdc3
- * If no event is received then undefined is returned after the timeout which defaults to 750ms
- */
-function waitForPreloadAgent(optionalTimeout?: number): Promise<DesktopAgent | undefined> {
-    connectionLog(`waitForPreloadAgent called`, LogLevel.DEBUG);
-    if (window.fdc3 != null) {
-        return Promise.resolve(window.fdc3);
-    }
-
-    const timeoutInMs = optionalTimeout ?? DEFAULT_AGENT_DISCOVERY_TIMEOUT;
-
-    return new Promise((resolve, reject) => {
-        // timeout after 5 seconds if fdc3 ready event not fired
-        fdc3ReadyTimeOut = setTimeout(() => {
-            connectionLog(`timed out looking for existing agent`, LogLevel.INFO);
-            cleanUp();
-            resolve(undefined);
-        }, timeoutInMs) as any; // Typed as any as Typescript gets confused between nodejs types and browser types
-
-        onFdc3Ready = () => {
-            cleanUp();
-
-            if (window.fdc3 != null) {
-                resolve(window.fdc3);
-            } else {
-                connectionLog(`reject as window.fdc3 is null when fdc3 ready fired`, LogLevel.ERROR);
-
-                reject(AgentError.AgentNotFound);
-            }
-        };
-
-        window.addEventListener('fdc3Ready', onFdc3Ready);
-    });
-}
-
-// keep track of window listeners so we can remove them later
-let windowHelloListeners: ((event: MessageEvent) => void)[] | undefined;
-
-/**
- * Attempts to locate a parent DesktopAgent and establish communication with it.
- * Resolves to undefined if no Desktop Agent Proxy is discovered within the timeout, allowing the
- * caller to fall back to a failover function or reject with AgentNotFound.
- */
-async function waitForProxyAgent(
+async function reconnectViaDiscovery(
+    storedDetails: DesktopAgentDetails,
+    helloMessage: BrowserTypes.WebConnectionProtocol1Hello,
     identityUrl: string,
-    params?: GetAgentParams,
-    storedDetails?: DesktopAgentDetails,
-): Promise<DesktopAgent | undefined> {
-    connectionLog(`waitForProxyAgent called`, LogLevel.DEBUG);
+    timeoutMs: number,
+    params: GetAgentParams | undefined,
+): Promise<DesktopAgent> {
+    let connection: ProxyConnection | undefined;
 
-    windowHelloListeners = windowHelloListeners ?? [];
+    try {
+        if (storedDetails.agentUrl != null) {
+            // an agentUrl was persisted - skip discovery and load it into a hidden iframe
+            connection = await connectToAgentUrl(helloMessage, storedDetails.agentUrl, timeoutMs);
+        } else {
+            const discovered = await discoverInterface(helloMessage, timeoutMs, {
+                preload: storedDetails.agentType === WebDesktopAgentType.Preload,
+                candidates: storedDetails.agentType === WebDesktopAgentType.Preload ? [] : discoverProxyCandidates(),
+            });
 
-    const helloMessage = generateHelloMessage(identityUrl, {
-        channelSelector: params?.channelSelector,
-        intentResolver: params?.intentResolver,
-    });
-
-    const connection = await discoverProxyConnection(helloMessage, params, storedDetails);
+            if (discovered?.kind === 'preload') {
+                persistDirectAgentDetails(discovered.agent, WebDesktopAgentType.Preload, identityUrl);
+                return discovered.agent;
+            }
+            if (discovered?.kind === 'handshake') {
+                connection = { messagePort: discovered.messagePort, agentType: WebDesktopAgentType.ProxyParent };
+            } else if (discovered?.kind === 'loadUrl') {
+                connection = await connectToAgentUrl(helloMessage, discovered.iframeUrl, timeoutMs);
+            }
+        }
+    } catch (error) {
+        connectionLog(`failed to reconnect using persisted DesktopAgentDetails`, LogLevel.ERROR, error);
+        return Promise.reject(AgentError.AgentNotFound);
+    }
 
     if (connection == null) {
-        connectionLog(`no Desktop Agent Proxy discovered within timeout`, LogLevel.INFO);
-        return undefined;
+        connectionLog(`unable to reconnect using persisted DesktopAgentDetails`, LogLevel.ERROR, storedDetails);
+        return Promise.reject(AgentError.AgentNotFound);
     }
-
-    connectionLog(`messagePort received`, LogLevel.DEBUG);
-
-    cleanUp();
 
     return createProxyAgent(helloMessage.meta.connectionAttemptUuid, connection, identityUrl, params, storedDetails);
 }
 
 /**
- * Discovers a Desktop Agent Proxy connection, racing all candidate parent windows/frames against a
- * discovery timeout. If the persisted details indicate a previously loaded agent URL, discovery is
- * skipped and the URL is loaded directly into a hidden iframe (per WCP step 1.2).
+ * Completes the connection to an interface located by discovery: a Desktop Agent Preload is returned
+ * directly, a WCP3Handshake proceeds to identity validation and a WCP2LoadUrl first loads the agent URL
+ * into a hidden iframe (WCP step 1.2, sub-step 4).
  */
-function discoverProxyConnection(
+async function connectToDiscoveredInterface(
+    discovered: DiscoveryResult,
     helloMessage: BrowserTypes.WebConnectionProtocol1Hello,
-    params?: GetAgentParams,
-    storedDetails?: DesktopAgentDetails,
-): Promise<ProxyConnection | undefined> {
-    const timeoutInMs = params?.timeoutMs ?? DEFAULT_AGENT_DISCOVERY_TIMEOUT;
+    agentType: WebDesktopAgentType,
+    identityUrl: string,
+    timeoutMs: number,
+    params: GetAgentParams | undefined,
+    storedDetails: DesktopAgentDetails | undefined,
+): Promise<DesktopAgent> {
+    switch (discovered.kind) {
+        case 'preload':
+            connectionLog(`Desktop Agent Preload found`, LogLevel.INFO);
+            persistDirectAgentDetails(discovered.agent, WebDesktopAgentType.Preload, identityUrl);
+            return discovered.agent;
 
-    return new Promise<ProxyConnection | undefined>((resolve, reject) => {
-        const timeout = setTimeout(() => resolve(undefined), timeoutInMs) as any;
+        case 'handshake':
+            return createProxyAgent(
+                helloMessage.meta.connectionAttemptUuid,
+                { messagePort: discovered.messagePort, agentType },
+                identityUrl,
+                params,
+                storedDetails,
+            );
 
-        const onConnected = (connection: ProxyConnection): void => {
-            clearTimeout(timeout);
-            resolve(connection);
-        };
-        const onError = (error: unknown): void => {
-            clearTimeout(timeout);
-            reject(error);
-        };
+        case 'loadUrl': {
+            connectionLog(`WCP2LoadUrl received, loading agent URL into hidden iframe`, LogLevel.INFO);
+            const connection = await connectToAgentUrl(helloMessage, discovered.iframeUrl, timeoutMs);
 
-        if (storedDetails?.agentUrl != null) {
-            // Reconnecting to a previously loaded agent URL - skip discovery and load it directly.
-            connectToAgentUrl(helloMessage, storedDetails.agentUrl).then(onConnected, onError);
-            return;
+            return createProxyAgent(
+                helloMessage.meta.connectionAttemptUuid,
+                // a connection made via a failover window keeps the Failover agentType
+                agentType === WebDesktopAgentType.Failover ? { ...connection, agentType } : connection,
+                identityUrl,
+                params,
+                storedDetails,
+            );
         }
+    }
+}
 
-        const candidates = discoverProxyCandidates();
-        connectionLog(`${candidates.length} candidates found`, LogLevel.DEBUG, candidates);
-
-        // Accept the first candidate to complete a handshake. Non-responding candidates simply never
-        // resolve and are cleaned up when the discovery timeout fires.
-        candidates.forEach(candidate => connectToProxyTarget(helloMessage, candidate).then(onConnected, onError));
+function createHelloMessage(
+    identityUrl: string,
+    params: GetAgentParams | undefined,
+): BrowserTypes.WebConnectionProtocol1Hello {
+    return generateHelloMessage(identityUrl, {
+        channelSelector: params?.channelSelector,
+        intentResolver: params?.intentResolver,
     });
 }
 
 /**
- * Establishes communication with a single candidate window/frame.
- * Sends a WCP1Hello and resolves once a WCP3Handshake (with MessagePort) is received. If the
- * candidate instead responds with a WCP2LoadUrl, the supplied URL is loaded into a hidden iframe and
- * the handshake is completed against the iframe.
+ * WCP step 1.2: attempts to discover a Desktop Agent Preload interface and/or a Desktop Agent Proxy
+ * interface (by sending a WCP1Hello to each candidate window) within a single timeout.
+ *
+ * As soon as an interface is discovered or the first correct response (a WCP3Handshake with a MessagePort,
+ * or a WCP2LoadUrl, quoting the hello's connectionAttemptUuid) is received from any candidate, the timeout
+ * is stopped and all listeners are removed so that later responses from other candidates are ignored.
+ * Resolves to undefined if nothing is discovered before the timeout expires.
  */
-async function connectToProxyTarget(
+function discoverInterface(
     helloMessage: BrowserTypes.WebConnectionProtocol1Hello,
-    candidate: Window,
-): Promise<ProxyConnection> {
-    const response = await awaitWcpResponse(helloMessage, candidate);
+    timeoutMs: number,
+    options: DiscoveryOptions,
+): Promise<DiscoveryResult | undefined> {
+    return new Promise<DiscoveryResult | undefined>((resolve, reject) => {
+        const cleanUpActions: (() => void)[] = [];
+        let settled = false;
 
-    if (isWCPHandshake(response.data)) {
-        return { messagePort: response.ports[0], agentType: WebDesktopAgentType.ProxyParent };
-    }
+        const settle = (action: () => void): void => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            cleanUpActions.forEach(cleanUpAction => cleanUpAction());
+            action();
+        };
 
-    // WCP2LoadUrl: load the provided URL into a hidden iframe and restart the protocol against it.
-    connectionLog(`WCP2LoadUrl received, loading agent URL into hidden iframe`, LogLevel.INFO);
-    return connectToAgentUrl(
-        helloMessage,
-        (response.data as BrowserTypes.WebConnectionProtocol2LoadURL).payload.iframeUrl,
-    );
+        const timeout = setTimeout(() => {
+            connectionLog(`no Desktop Agent discovered within ${timeoutMs}ms`, LogLevel.INFO);
+            settle(() => resolve(undefined));
+        }, timeoutMs) as any; // Typed as any as Typescript gets confused between nodejs types and browser types
+        cleanUpActions.push(() => clearTimeout(timeout));
+
+        if (options.preload) {
+            const existingAgent = window.fdc3;
+            if (existingAgent != null) {
+                settle(() => resolve({ kind: 'preload', agent: existingAgent }));
+                return;
+            }
+
+            const onFdc3Ready = (): void => {
+                const readyAgent = window.fdc3;
+                if (readyAgent != null) {
+                    settle(() => resolve({ kind: 'preload', agent: readyAgent }));
+                } else {
+                    connectionLog(`reject as window.fdc3 is null when fdc3 ready fired`, LogLevel.ERROR);
+                    settle(() => reject(AgentError.AgentNotFound));
+                }
+            };
+            window.addEventListener(FDC3_READY_EVENT, onFdc3Ready);
+            cleanUpActions.push(() => window.removeEventListener(FDC3_READY_EVENT, onFdc3Ready));
+        }
+
+        if (options.candidates.length > 0) {
+            connectionLog(`${options.candidates.length} candidates found`, LogLevel.DEBUG, options.candidates);
+
+            const onMessage = (event: MessageEvent): void => {
+                if (event.data?.meta?.connectionAttemptUuid !== helloMessage.meta.connectionAttemptUuid) {
+                    return;
+                }
+                if (options.expectedSource != null && event.source != null && event.source !== options.expectedSource) {
+                    return;
+                }
+
+                const messagePort = event.ports?.[0];
+
+                if (isWCPHandshake(event.data) && messagePort != null) {
+                    connectionLog(`handshake response received`, LogLevel.INFO);
+                    settle(() => resolve({ kind: 'handshake', messagePort }));
+                } else if (isWCPLoadUrl(event.data)) {
+                    connectionLog(`load url response received`, LogLevel.INFO);
+                    settle(() => resolve({ kind: 'loadUrl', iframeUrl: event.data.payload.iframeUrl }));
+                }
+            };
+
+            // add the listener before posting so that synchronous responses are not missed
+            window.addEventListener('message', onMessage);
+            cleanUpActions.push(() => window.removeEventListener('message', onMessage));
+
+            options.candidates.forEach(candidate => candidate.postMessage(helloMessage, { targetOrigin: '*' }));
+        }
+    });
 }
 
 /**
- * Loads an agent URL into a hidden iframe and completes the WCP handshake against it.
+ * Loads an agent URL into a hidden iframe and completes the WCP handshake against it (WCP step 1.2,
+ * sub-step 4). Once the iframe has loaded a new timeout is used to limit the wait for a WCP3Handshake;
+ * if it expires, or the iframe fails to load, the promise rejects with AgentError.ErrorOnConnect.
  */
 async function connectToAgentUrl(
     helloMessage: BrowserTypes.WebConnectionProtocol1Hello,
     agentUrl: string,
+    timeoutMs: number,
 ): Promise<ProxyConnection> {
     const iframeWindow = await loadHiddenIframe(agentUrl);
 
-    // Only a WCP3Handshake is valid here - a hidden agent iframe must not send another WCP2LoadUrl.
-    const response = await awaitWcpResponse(helloMessage, iframeWindow, true);
-
-    return {
-        messagePort: response.ports[0],
-        agentType: WebDesktopAgentType.ProxyUrl,
-        agentUrl,
-    };
-}
-
-/**
- * Posts a WCP1Hello to the target window and resolves with the first correct response.
- * Correct responses are WCP3Handshake (with a MessagePort) or, unless handshakeOnly is set,
- * WCP2LoadUrl - both must quote the connectionAttemptUuid from the original WCP1Hello.
- */
-function awaitWcpResponse(
-    helloMessage: BrowserTypes.WebConnectionProtocol1Hello,
-    targetWindow: Window,
-    handshakeOnly: boolean = false,
-): Promise<MessageEvent> {
-    return new Promise<MessageEvent>(resolve => {
-        if (windowHelloListeners == null) {
-            // if there is no array to record our listeners assume a connection has already been made
-            return;
-        }
-
-        const eventListener = (event: MessageEvent): void => {
-            if (event.data?.meta?.connectionAttemptUuid !== helloMessage.meta.connectionAttemptUuid) {
-                return;
-            }
-
-            if (isWCPHandshake(event.data) && event.ports[0] != null) {
-                connectionLog(`handshake response received`, LogLevel.INFO);
-                resolve(event);
-            } else if (!handshakeOnly && isWCPLoadUrl(event.data)) {
-                connectionLog(`load url response received`, LogLevel.INFO);
-                resolve(event);
-            }
-        };
-
-        // keep track of event listeners
-        windowHelloListeners.push(eventListener);
-        window.addEventListener('message', eventListener);
-
-        targetWindow.postMessage(helloMessage, { targetOrigin: '*' });
+    const response = await discoverInterface(helloMessage, timeoutMs, {
+        preload: false,
+        candidates: [iframeWindow],
+        expectedSource: iframeWindow,
     });
+
+    // Only a WCP3Handshake is valid here - a hidden agent iframe must not send another WCP2LoadUrl.
+    if (response?.kind !== 'handshake') {
+        connectionLog(`no WCP3Handshake received from hidden iframe`, LogLevel.ERROR, { agentUrl, response });
+        throw AgentError.ErrorOnConnect;
+    }
+
+    return { messagePort: response.messagePort, agentType: WebDesktopAgentType.ProxyUrl, agentUrl };
 }
 
 /**
@@ -417,34 +466,40 @@ function loadHiddenIframe(url: string): Promise<WindowProxy> {
  */
 async function runFailover(
     identityUrl: string,
+    timeoutMs: number,
     params: GetAgentParams,
     storedDetails: DesktopAgentDetails | undefined,
 ): Promise<DesktopAgent> {
-    proxyLog(`calling failover function`, LogLevel.INFO);
-    const failoverResult = await params.failover!(params);
+    if (typeof params.failover !== 'function') {
+        connectionLog(`failover is not a function`, LogLevel.ERROR, params.failover);
+        return Promise.reject(AgentError.InvalidFailover);
+    }
 
-    if (failoverResult instanceof Window) {
+    proxyLog(`calling failover function`, LogLevel.INFO);
+    const failoverResult: unknown = await params.failover(params);
+
+    // Checked before isDesktopAgent: reading arbitrary properties of a cross-origin WindowProxy throws
+    if (isWindowProxy(failoverResult)) {
         proxyLog(`failover function returned a window, restarting WCP handshake against it`, LogLevel.INFO);
 
-        windowHelloListeners = windowHelloListeners ?? [];
-        const helloMessage = generateHelloMessage(identityUrl, {
-            channelSelector: params.channelSelector,
-            intentResolver: params.intentResolver,
+        const helloMessage = createHelloMessage(identityUrl, params);
+        const discovered = await discoverInterface(helloMessage, timeoutMs, {
+            preload: false,
+            candidates: [failoverResult],
+            expectedSource: failoverResult,
         });
 
-        // Restart the handshake against the supplied window, bounded by the discovery timeout. A
-        // window that never completes the handshake rejects with ErrorOnConnect (per WCP step 1.2).
-        const connection = await withTimeout(
-            connectToProxyTarget(helloMessage, failoverResult),
-            params.timeoutMs ?? DEFAULT_AGENT_DISCOVERY_TIMEOUT,
-            AgentError.ErrorOnConnect,
-        );
-        cleanUp();
+        if (discovered == null) {
+            connectionLog(`window returned by failover did not respond to WCP1Hello`, LogLevel.ERROR);
+            return Promise.reject(AgentError.ErrorOnConnect);
+        }
 
-        return createProxyAgent(
-            helloMessage.meta.connectionAttemptUuid,
-            { ...connection, agentType: WebDesktopAgentType.Failover },
+        return connectToDiscoveredInterface(
+            discovered,
+            helloMessage,
+            WebDesktopAgentType.Failover,
             identityUrl,
+            timeoutMs,
             params,
             storedDetails,
         );
@@ -452,6 +507,7 @@ async function runFailover(
 
     if (isDesktopAgent(failoverResult)) {
         proxyLog(`Failover function created agent`, LogLevel.INFO);
+        persistDirectAgentDetails(failoverResult, WebDesktopAgentType.Failover, identityUrl);
         return failoverResult;
     }
 
@@ -460,19 +516,69 @@ async function runFailover(
 }
 
 /**
- * Rejects with the supplied error if the wrapped promise does not settle within timeoutMs.
+ * Type guard for a WindowProxy (e.g. from window.open() or an iframe's contentWindow).
+ * `instanceof Window` cannot be used as it is false for cross-origin windows (their prototype is not
+ * exposed). `window` and `postMessage` are among the few properties readable on a cross-origin
+ * WindowProxy, and `window` always refers back to the WindowProxy itself.
  */
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, error: unknown): Promise<T> {
-    return Promise.race([promise, new Promise<T>((_, reject) => setTimeout(() => reject(error), timeoutMs))]);
+function isWindowProxy(value: unknown): value is Window {
+    try {
+        return (
+            value != null &&
+            typeof value === 'object' &&
+            (value as Window).window === value &&
+            typeof (value as Window).postMessage === 'function'
+        );
+    } catch {
+        return false;
+    }
 }
 
 /**
- * Type guard distinguishing a DesktopAgent returned by a failover function from other (invalid)
- * return values. A WindowProxy is handled separately before this is reached, so any non-null object
- * is treated as a DesktopAgent and anything else (null, primitives) is an invalid failover result.
+ * Type guard for a DesktopAgent implementation returned by a failover function.
  */
 function isDesktopAgent(value: unknown): value is DesktopAgent {
-    return value != null && typeof value === 'object';
+    try {
+        return (
+            value != null &&
+            typeof value === 'object' &&
+            typeof (value as DesktopAgent).getInfo === 'function' &&
+            typeof (value as DesktopAgent).broadcast === 'function'
+        );
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * WCP step 3: persists DesktopAgentDetails for a DesktopAgent that was returned directly (a Desktop Agent
+ * Preload or an agent returned by a failover function). These agents do not perform WCP identity validation
+ * and so never issue an instanceUuid; the appId and instanceId are read from the agent's ImplementationMetadata
+ * and, as in the FDC3 reference implementation, the instanceId is repeated in place of the instanceUuid.
+ * This is best-effort and does not delay resolution of getAgent().
+ */
+function persistDirectAgentDetails(agent: DesktopAgent, agentType: WebDesktopAgentType, identityUrl: string): void {
+    Promise.resolve()
+        .then(() => agent.getInfo())
+        .then(implementationMetadata => {
+            const appMetadata = implementationMetadata?.appMetadata;
+
+            if (appMetadata?.appId == null) {
+                return;
+            }
+
+            const instanceId = appMetadata.instanceId ?? 'unknown';
+
+            setDesktopAgentDetails({
+                agentType,
+                identityUrl,
+                actualUrl: window.location.href,
+                appId: appMetadata.appId,
+                instanceId,
+                instanceUuid: instanceId,
+            });
+        })
+        .catch(error => connectionLog(`unable to persist DesktopAgentDetails`, LogLevel.WARN, error));
 }
 
 /**
